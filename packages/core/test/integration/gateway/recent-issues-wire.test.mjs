@@ -11,6 +11,106 @@ import test from "node:test";
 // #1806 and #1808, and at the patched build to verify the fixes.
 const gatewayEntry = process.env.CCR_TEST_GATEWAY_ENTRY;
 
+test("Responses tool calls reach Chat Completions before the finish frame and accept tool results", {
+  timeout: 30000
+}, async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "ccr-responses-chat-tools-"));
+  const entry = gatewayEntry ?? path.resolve(".test-dist/core/runtime/next-ai-gateway.js");
+  const model = "responses-tool-fixture";
+  const message = { type: "message", role: "assistant", content: [{ type: "output_text", text: "Checking." }] };
+  const call = (name, args) => ({
+    type: "function_call", id: `fc_${name}`, call_id: `call_${name}`, status: "completed", name, arguments: args
+  });
+  const first = call("read", '{"file":"marker.txt"}');
+  const second = call("evaluate", '{"value":7}');
+  const third = call("report", '{"verified":true}');
+  const observed = [];
+  const upstream = createServer(async (request, response) => {
+    let text = "";
+    for await (const chunk of request) text += chunk;
+    const payload = JSON.parse(text);
+    const outputs = (payload.input ?? []).filter(item => item.type === "function_call_output");
+    observed.push({ url: request.url, outputs });
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    const event = (type, body) => response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...body })}\n\n`);
+    const responseId = { id: "resp_tool_test", object: "response", model };
+    event("response.created", { response: { ...responseId, status: "in_progress", output: [] } });
+    event("response.output_text.delta", { delta: outputs.length ? "Verified marker." : "Checking." });
+    if (!outputs.length) {
+      event("response.output_item.added", { output_index: 1, item: { ...first, status: "in_progress", arguments: "" } });
+      event("response.function_call_arguments.delta", { output_index: 1, item_id: first.id, delta: '{"file":' });
+      event("response.output_item.done", { output_index: 3, item: third });
+      event("response.output_item.done", { output_index: 1, item: first });
+      event("response.output_item.done", { output_index: 4, item: { ...call("discard", "{}"), status: "incomplete" } });
+    }
+    event("response.completed", { response: {
+      ...responseId,
+      status: "completed",
+      output: outputs.length ? [] : [message, first, second],
+      usage: { input_tokens: 12, output_tokens: 9, total_tokens: 21 }
+    } });
+    response.end();
+  });
+  let gateway;
+  try {
+    const upstreamUrl = await listen(upstream);
+    gateway = await startGateway(root, {
+      host: "127.0.0.1",
+      logging: { level: "error", accessLog: false },
+      auth: { enabled: false },
+      providers: [{ name: "fixture", type: "openai_responses", baseUrl: `${upstreamUrl}/v1`, apiKey: "test", models: [model] }]
+    }, entry);
+    const tools = ["read", "evaluate", "report"].map(name => ({
+      type: "function", function: { name, parameters: { type: "object", properties: {} } }
+    }));
+    const send = async (route, body) => {
+      const response = await fetch(gateway.url + route, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: `fixture/${model}`, stream: true, ...body }),
+        signal: AbortSignal.timeout(8000)
+      });
+      assert.equal(response.status, 200);
+      return response.text();
+    };
+    const frames = raw => [...raw.matchAll(/^data: (.+)$/gm)].map(match => match[1] === "[DONE]" ? match[1] : JSON.parse(match[1]));
+    const initial = { role: "user", content: "Read the marker, then continue." };
+    const firstStream = frames(await send("/v1/chat/completions", { messages: [initial], tools }));
+    const firstChunks = firstStream.slice(0, -1);
+    const toolCalls = firstChunks.flatMap(chunk => chunk.choices[0].delta?.tool_calls ?? []);
+    assert.equal(firstChunks.map(chunk => chunk.choices[0].delta?.content ?? "").join(""), "Checking.");
+    assert.deepEqual(toolCalls, [first, second, third].map((item, index) => ({
+      index, id: item.call_id, type: "function", function: { name: item.name, arguments: item.arguments }
+    })));
+    assert.equal(firstChunks.at(-2).choices[0].delta.tool_calls.length, 3);
+    assert.equal(firstChunks.at(-1).choices[0].finish_reason, "tool_calls");
+    assert.equal(firstChunks.at(-1).usage.total_tokens, 21);
+    assert.equal(firstStream.at(-1), "[DONE]");
+
+    const continuation = frames(await send("/v1/chat/completions", {
+      tools,
+      messages: [
+        initial,
+        { role: "assistant", tool_calls: toolCalls.map(({ id, type, function: fn }) => ({ id, type, function: fn })) },
+        ...toolCalls.map(item => ({ role: "tool", tool_call_id: item.id, content: "marker known" }))
+      ]
+    }));
+    assert.equal(continuation[1].choices[0].delta.content, "Verified marker.");
+    assert.equal(continuation.at(-2).choices[0].finish_reason, "stop");
+    assert.equal(continuation.at(-1), "[DONE]");
+    assert.deepEqual(observed[1].outputs.map(item => item.call_id), [first, second, third].map(item => item.call_id));
+
+    const native = frames(await send("/v1/responses", { input: [initial], tools: tools.map(tool => ({ type: "function", ...tool.function })) }));
+    assert.ok(native.some(event => event.type === "response.output_item.done" && event.item.call_id === first.call_id));
+    assert.ok(native.every(event => event.object !== "chat.completion.chunk"));
+    assert.ok(observed.every(item => item.url === "/v1/responses"));
+  } finally {
+    if (gateway) await stopGateway(gateway);
+    await close(upstream);
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
 test("recent issues: production HTTP, OAuth rotation, tool replay, logs and usage SQLite", {
   skip: !gatewayEntry && "set CCR_TEST_GATEWAY_ENTRY to the gateway production entry",
   timeout: 60000
@@ -240,14 +340,14 @@ async function until(predicate, message, timeout = 10000) {
   do { if (await predicate()) return; await new Promise(resolve => setTimeout(resolve, 50)); } while (Date.now() < end);
   assert.fail(message);
 }
-async function startGateway(root, config) {
+async function startGateway(root, config, entry = gatewayEntry) {
   const reserve = createServer();
   const url = await listen(reserve);
   const port = reserve.address().port;
   await close(reserve);
   const file = path.join(root, "gateway.json");
   writeFileSync(file, JSON.stringify({ ...config, port }));
-  const child = spawn(process.execPath, [gatewayEntry], { env: { ...process.env, GATEWAY_CONFIG_PATH: file, ELECTRON_RUN_AS_NODE: "1" }, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [entry], { env: { ...process.env, GATEWAY_CONFIG_PATH: file, ELECTRON_RUN_AS_NODE: "1" }, stdio: ["ignore", "pipe", "pipe"] });
   let output = "";
   child.stdout.on("data", chunk => output += chunk);
   child.stderr.on("data", chunk => output += chunk);

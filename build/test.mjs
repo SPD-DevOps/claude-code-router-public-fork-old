@@ -2,6 +2,7 @@ import esbuild from "esbuild";
 import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gatewayRuntimeInput, responsesChatToolCallsPlugin } from "./esbuild.config.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(__dirname, "..");
@@ -29,6 +30,7 @@ const testProjects = {
       "runtime/gateway-bootstrap": path.join(packageRoots.core, "gateway", "core-runtime", "gateway-bootstrap.ts"),
       "runtime/local-agent-auth-provider-hook": path.join(packageRoots.core, "gateway", "core-runtime", "local-agent-auth-provider-hook.ts"),
       "runtime/media-tools-proxy-mcp": path.join(packageRoots.core, "mcp", "media-tools-proxy-mcp.ts"),
+      "runtime/next-ai-gateway": gatewayRuntimeInput,
       "runtime/request-log-worker": path.join(packageRoots.core, "observability", "request-log-worker.ts"),
       "runtime/router-plugin": path.join(packageRoots.core, "gateway", "core-runtime", "router-plugin.ts"),
       "runtime/route-script-worker": path.join(packageRoots.core, "routing", "route-script-worker.ts"),
@@ -111,7 +113,7 @@ for (const [name, project] of selectedProjects) {
     logLevel: "info",
     outdir: projectOutDir,
     platform: "node",
-    plugins: [rendererAliasPlugin(), packageAliasPlugin()],
+    plugins: [rendererAliasPlugin(), packageAliasPlugin(), ...(name === "core" ? [responsesChatToolCallsPlugin] : [])],
     target: "node22"
   });
 }
