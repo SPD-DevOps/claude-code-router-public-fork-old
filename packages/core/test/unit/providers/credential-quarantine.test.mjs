@@ -18,7 +18,9 @@ test('429 quarantine persists across restart, is account-wide, expires after 1h 
     const restarted = new CredentialQuarantineStore(file, () => now);
     restarted.quarantine('Claude::first');
     assert.equal(restarted.read('Claude::first').until, 1000 + credentialQuarantineMs);
-    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    }
     now = 1000 + credentialQuarantineMs;
     assert.equal(restarted.read('Claude::first'), undefined);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }

@@ -44,7 +44,7 @@ import { RequestRouteTraceRecorder } from "@ccr/core/observability/route-trace";
 import { coreGatewayUsageAttributionConfig } from "@ccr/core/gateway/core-runtime/config-compiler";
 import { providerModelPricingForUsage } from "@ccr/core/models/pricing-service";
 import { fetchWithSystemProxy } from "@ccr/core/proxy/system-proxy-fetch";
-import { clientClosedRequestStatusCode, clientDisconnectMessage, coreGatewayAuthHeader, resolveStreamRequestLogOutcome, UpstreamRequestError } from "@ccr/core/gateway/internal/shared";
+import { clientClosedRequestStatusCode, clientDisconnectMessage, coreGatewayAuthHeader, ProviderCredentialsQuarantinedError, resolveStreamRequestLogOutcome, UpstreamRequestError } from "@ccr/core/gateway/internal/shared";
 import type { BrowserWebSearchMcpIntegration, BrowserWebSearchProtocolRecord, UpstreamFetchResult } from "@ccr/core/gateway/internal/shared";
 import { cancelResponseBody, destroyResponseStreams, fetchUpstreamWithFallback, mergeFallbackResponseHeaders, rewriteCapabilityResponseHeaders, uniqueStreams, upstreamResponseHeaders } from "@ccr/core/gateway/upstream/executor";
 import { requestProtocolForPath, shouldApplyGatewayRouting } from "@ccr/core/routing/protocol-endpoints";
@@ -346,6 +346,46 @@ export class GatewayRequestPipeline {
       };
 
       const shouldCaptureUsage = shouldCaptureGatewayUsage(method, path);
+      const respondToProviderQuarantine = (error: ProviderCredentialsQuarantinedError) => {
+        const responseHeaders = new Headers(pluginResponseHeaders);
+        responseHeaders.set("cache-control", "no-store");
+        responseHeaders.set("content-type", "application/json; charset=utf-8");
+        responseHeaders.set("retry-after", String(Math.max(0, Math.ceil((error.retryAt - Date.now()) / 1000))));
+        const bodyText = `${JSON.stringify({
+          ...(requestProtocol === "anthropic_messages" ? { type: "error" } : {}),
+          error: {
+            type: "rate_limit_error",
+            code: "usage_limit_reached",
+            message: error.message,
+            provider: error.providerName,
+            retry_at: new Date(error.retryAt).toISOString(),
+            accounts: error.accounts.map((account) => ({
+              id: account.id,
+              name: account.label,
+              retry_at: new Date(account.retryAt).toISOString()
+            }))
+          }
+        })}\n`;
+        responseHeaders.set("content-length", String(Buffer.byteLength(bodyText)));
+        response.writeHead(429, Object.fromEntries(filteredResponseHeaders(responseHeaders)));
+        if (shouldCaptureUsage) {
+          recordUsage({
+            bodyText,
+            client,
+            durationMs: Date.now() - startedAt,
+            fallbackModel: routedModel,
+            method,
+            path,
+            providerName: error.providerName,
+            providerProtocol: requestProtocol,
+            requestId,
+            responseHeaders,
+            statusCode: 429
+          });
+        }
+        writeRequestLog(429, responseHeaders, bodyText, false, error.message);
+        response.end(bodyText);
+      };
       if (shouldServeGatewayModelsResponse(method, path)) {
         if (!reserveApiKeyLimits(apiKey, request, response, bodyToForward)) {
           return;
@@ -805,6 +845,10 @@ export class GatewayRequestPipeline {
           writeRequestLog(clientClosedRequestStatusCode, new Headers(pluginResponseHeaders), "", false, clientDisconnectMessage);
           return;
         }
+        if (error instanceof UpstreamRequestError && error.cause instanceof ProviderCredentialsQuarantinedError) {
+          respondToProviderQuarantine(error.cause);
+          return;
+        }
         const errorResponseHeaders = new Headers(pluginResponseHeaders);
         if (shouldCaptureUsage) {
           recordUsage({
@@ -905,11 +949,17 @@ export class GatewayRequestPipeline {
       if (codexApplyPatchBridgeActive || codexMultiAgentBridgeActive || appendContextArchiveFooter || transformCodexCompactResponse || rewriteAnthropicResponseModel) {
         responseHeaders.delete("content-length");
       }
-      recordProviderCredentialOutcome(this.config, method, upstreamResult.attempt, upstreamResponse.status, responseHeaders);
+      const providerQuarantine = recordProviderCredentialOutcome(this.config, method, upstreamResult.attempt, upstreamResponse.status, responseHeaders);
       if (clientDisconnected || response.destroyed) {
         await cancelResponseBody(upstreamResponse);
         finalizeOpenRouterDiscountSelection(false);
         writeRequestLog(clientClosedRequestStatusCode, responseHeaders, "", false, clientDisconnectMessage);
+        return;
+      }
+      if (providerQuarantine) {
+        void cancelResponseBody(upstreamResponse);
+        finalizeOpenRouterDiscountSelection(false);
+        respondToProviderQuarantine(providerQuarantine);
         return;
       }
       if (

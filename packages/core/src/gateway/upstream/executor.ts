@@ -10,7 +10,7 @@ import { modelRegistryForConfig, normalizeRouteSelector, parseProviderModelSelec
 import { requestProtocolForPath } from "@ccr/core/routing/protocol-endpoints";
 import { resolveConfiguredProviderModelSelector, resolveUniqueConfiguredProviderModelSelector } from "@ccr/core/routing/model-resolution";
 import { estimateLimitUsage } from "@ccr/core/gateway/limits/window-limiter";
-import { providerCredentialLimitState, readProviderCredentialCooldown, recordProviderCredentialOutcome } from "@ccr/core/providers/credential-pool";
+import { providerCredentialLimitState, readProviderCredentialCooldown, recordProviderCredentialOutcome, reportProviderCredentialQuarantine } from "@ccr/core/providers/credential-pool";
 import { isRecord, stringValue } from "@ccr/core/gateway/internal/value";
 import { isLocalClaudeCodeOauthProviderPlugin, mergeAnthropicBetaValues } from "@ccr/core/providers/oauth-plugin";
 import { abortSignalMessage, formatError, omitLocalObservabilityHeaders, shouldSendBody, withCoreGatewayAuthHeader } from "@ccr/core/gateway/http/io";
@@ -543,7 +543,8 @@ export async function fetchUpstreamWithFallback(input: {
       });
 
       if (hasNextAttempt && shouldFallbackAfterStatus(response.status, fallbackMode)) {
-        const delayMs = retryDelayAfterStatus(response.headers, failedAttempts.length);
+        const quarantine = recordProviderCredentialOutcome(input.config, input.method, attempt, response.status, response.headers);
+        const delayMs = quarantine ? 0 : retryDelayAfterStatus(response.headers, failedAttempts.length);
         input.trace?.capture({
           attempt: attemptNumber,
           durationMs: Date.now() - attemptStartedAt,
@@ -569,7 +570,6 @@ export async function fetchUpstreamWithFallback(input: {
           model: attempt.model,
           statusCode: response.status
         });
-        recordProviderCredentialOutcome(input.config, input.method, attempt, response.status, response.headers);
         // Failed response bodies may never finish. Start cancellation without
         // waiting for upstream cleanup before trying the next provider.
         void cancelResponseBody(response);
@@ -1084,8 +1084,9 @@ function selectProviderCredentials(
     };
   });
   const eligible = candidates.filter((candidate) => candidate.cooldown?.reason !== "HTTP 429");
-  if (eligible.length === 0 && candidates.length > 0) {
-    throw new ProviderCredentialsQuarantinedError(provider.name);
+  if (eligible.length === 0) {
+    const quarantine = reportProviderCredentialQuarantine(provider, candidates);
+    if (quarantine) throw quarantine;
   }
   const available = eligible.filter((candidate) => !candidate.cooldown && !candidate.limitState.blocked);
   const sorted = sortProviderCredentialCandidates(available.length > 0 ? available : eligible);
