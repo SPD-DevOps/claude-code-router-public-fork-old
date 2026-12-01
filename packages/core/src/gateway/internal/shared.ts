@@ -235,13 +235,26 @@ export class UpstreamRequestError extends Error {
 }
 
 
-export class ProviderCredentialsQuarantinedError extends Error {
-  readonly providerName: string;
+export type QuarantinedProviderAccount = {
+  id: string;
+  label: string;
+  retryAt: number;
+};
 
-  constructor(providerName: string) {
-    super(`All credentials for ${providerName} are quarantined after HTTP 429; retry after quarantine expires.`);
+const quarantineClock = new Intl.DateTimeFormat("en-GB", {
+  hour: "2-digit",
+  minute: "2-digit",
+  timeZoneName: "short"
+});
+
+export class ProviderCredentialsQuarantinedError extends Error {
+  readonly retryAt: number;
+
+  constructor(readonly providerName: string, readonly accounts: readonly QuarantinedProviderAccount[]) {
+    const limits = accounts.map((account) => `${account.label} until ${quarantineClock.format(account.retryAt)}`).join(", ");
+    super(`Usage limit reached for ${limits}. All credentials for ${providerName} are quarantined after HTTP 429.`);
     this.name = "ProviderCredentialsQuarantinedError";
-    this.providerName = providerName;
+    this.retryAt = Math.min(...accounts.map((account) => account.retryAt));
   }
 }
 

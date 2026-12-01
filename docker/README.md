@@ -194,6 +194,7 @@ Most deployments should set only `CCR_WEB_AUTH_TOKEN`, `CCR_PUBLIC_BASE_URL`, an
 | `CCR_PUBLIC_HOST` | `127.0.0.1` | Used only to derive `CCR_PUBLIC_BASE_URL` when the full URL is unset; it does not change Docker port publishing. |
 | `CCR_PUBLIC_PORT` | `3458` | Used only to derive `CCR_PUBLIC_BASE_URL` when the full URL is unset. |
 | `CCR_DATA_DIR` | `/data` | Container data root and process `HOME`. Mount persistent storage here. |
+| `CCR_DEVOPS_ALERTS_WEBHOOK_URL` | Unset | Discord webhook for `#devops-alerts`. CCR sends one alert per provider when every enabled account is in HTTP 429 quarantine. Store the webhook URL as a deployment secret. |
 | `CCR_NGINX_PORT` | `8080` | Container-private Nginx listen port. Match the container side of the published mapping if changed. |
 | `CCR_WEB_HOST` | `127.0.0.1` | Container-private management server host. |
 | `CCR_WEB_PORT` | `3459` | Container-private management server port. |

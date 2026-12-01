@@ -22,10 +22,13 @@ import { findProviderPresetByBaseUrl, providerEndpointCanReceiveProviderApiKey }
 import { fetchWithSystemProxy } from "@ccr/core/proxy/system-proxy-fetch";
 import { normalizeProviderBaseUrl, providerUrlWithDefaultScheme } from "@ccr/core/providers/url";
 import { fetchProviderAccountWebContentJson } from "@ccr/core/providers/account-webcontent";
+import { readProviderCredentialCooldown } from "@ccr/core/providers/credential-pool";
+import { activeProviderCredentials, providerCredentialRuntimeId } from "@ccr/core/providers/runtime-topology";
 import { isGatewayProviderEnabled } from "@ccr/core/contracts/app";
 import type {
   AppConfig,
   GatewayProviderConfig,
+  ProviderAccountAvailability,
   ProviderAccountConfig,
   ProviderAccountConnectorConfig,
   ProviderAccountConnectorError,
@@ -136,16 +139,48 @@ export async function getProviderAccountSnapshots(
     return provider.name.trim().toLowerCase() === normalizedProviderName;
   });
 
-  const snapshots = await Promise.all(
-    providers.flatMap((provider) => {
-      const targets = providerAccountTargets(provider);
-      if (targets.length > 0) {
-        return targets.map((target) => resolveProviderAccountSnapshot(config, target, options));
-      }
-      return providerAccountUnavailableSnapshots(provider).map((snapshot) => Promise.resolve(snapshot));
-    })
-  );
-  return snapshots.filter((snapshot): snapshot is ProviderAccountSnapshot => Boolean(snapshot));
+  const snapshots = await Promise.all(providers.map(async (provider) => {
+    const targets = providerAccountTargets(provider);
+    const accountSnapshots = targets.length > 0
+      ? await Promise.all(targets.map((target) => resolveProviderAccountSnapshot(config, target, options)))
+      : providerAccountUnavailableSnapshots(provider);
+    const byCredential = new Map(
+      accountSnapshots.filter((snapshot): snapshot is ProviderAccountSnapshot => Boolean(snapshot))
+        .map((snapshot) => [snapshot.credentialId, snapshot])
+    );
+
+    // Read routing state after loading the cached usage meters.
+    for (const credential of activeProviderCredentials(provider)) {
+      const id = providerCredentialRuntimeId(provider, credential);
+      const snapshot = byCredential.get(id)
+        ?? providerAccountUnavailableSnapshot(provider, credential.account ?? provider.account, credential)
+        ?? {
+          credentialId: id,
+          credentialLabel: credential.name ?? credential.label ?? credential.id,
+          meters: [],
+          provider: provider.name.trim(),
+          source: "unsupported",
+          status: "unsupported",
+          updatedAt: new Date().toISOString()
+        } satisfies ProviderAccountSnapshot;
+      byCredential.set(id, { ...snapshot, availability: providerAccountAvailability(provider, credential) });
+    }
+    return [...byCredential.values()];
+  }));
+  return snapshots.flat();
+}
+
+function providerAccountAvailability(provider: GatewayProviderConfig, credential: ProviderCredentialConfig): ProviderAccountAvailability {
+  try {
+    const cooldown = readProviderCredentialCooldown(provider, credential);
+    if (!cooldown) return { status: "ok" };
+    if (cooldown.reason === "HTTP 429") {
+      return { status: "rate_limited", retryAt: new Date(cooldown.until).toISOString() };
+    }
+    return { status: "error", reason: cooldown.reason };
+  } catch {
+    return { status: "error", reason: "CCR could not read credential quarantine state." };
+  }
 }
 
 export function invalidateProviderAccountSnapshotCache(providerName?: string): void {
@@ -583,13 +618,6 @@ function effectiveProviderAccountConfig(
     ...presetAccount,
     refreshIntervalMs: account.refreshIntervalMs ?? presetAccount.refreshIntervalMs
   };
-}
-
-function activeProviderCredentials(provider: GatewayProviderConfig): ProviderCredentialConfig[] {
-  return (provider.credentials ?? []).filter((credential) =>
-    credential.enabled !== false &&
-    Boolean(providerCredentialApiKey(credential))
-  );
 }
 
 function providerWithCredentialApiKey(
@@ -2131,20 +2159,6 @@ function providerBaseUrl(provider: GatewayProviderConfig): string {
 
 function providerApiKey(provider: GatewayProviderConfig): string {
   return provider.api_key || provider.apiKey || provider.apikey || "";
-}
-
-function providerCredentialRuntimeId(
-  provider: GatewayProviderConfig,
-  credential: ProviderCredentialConfig,
-  index = provider.credentials?.indexOf(credential) ?? -1
-): string {
-  const explicitId = credential.id?.trim();
-  if (explicitId) {
-    return explicitId;
-  }
-  const oneBasedIndex = index >= 0 ? index + 1 : 1;
-  const label = credential.name?.trim() || credential.label?.trim();
-  return label ? `${providerCredentialSlug(label)}-${oneBasedIndex}` : `key-${oneBasedIndex}`;
 }
 
 function providerCredentialApiKey(credential: ProviderCredentialConfig): string {

@@ -2638,7 +2638,7 @@ function ProviderAccountsOverview({
   const filteredAccounts = selectedAccountProviders.size > 0
     ? sortedAccounts.filter((account) => providerAccountSelectionMatches(account, selectedAccountProviders))
     : sortedAccounts
-      .filter((account) => account.meters.length > 0 || account.status === "error");
+      .filter((account) => account.availability || account.meters.length > 0 || account.status === "error");
   const visibleAccounts = providerAccountOrderAccounts(filteredAccounts, accountCardOrder);
   const isSingleAccount = visibleAccounts.length === 1;
   const showHeading = dimensions.height >= 2 && dimensions.width >= 2;
@@ -2700,6 +2700,7 @@ function ProviderAccountsOverview({
                     <ProviderAccountLogo account={account} className="h-7 w-7 rounded-md" providers={providers} />
                     <div className="min-w-0">
                       <div className="truncate text-[12px] font-semibold">{providerAccountSnapshotLabel(account)}</div>
+                      <ProviderAccountAvailabilityLabel account={account} />
                       {providerAccountShowSource(dimensions) && meter ? <div className="truncate text-[11px] text-muted-foreground">{t(meter.label)}</div> : null}
                       {providerAccountShowRefreshTime(dimensions) ? <div className="truncate text-[11px] text-muted-foreground">{formatProviderAccountRefreshTime(account, t)}</div> : null}
                     </div>
@@ -2724,6 +2725,7 @@ function ProviderAccountsOverview({
                       <ProviderAccountLogo account={account} className="h-6 w-6 rounded-md" providers={providers} />
                       <div className="min-w-0">
                         <div className="truncate text-[12px] font-semibold">{providerAccountSnapshotLabel(account)}</div>
+                        <ProviderAccountAvailabilityLabel account={account} />
                         {providerAccountShowSource(dimensions) && meter ? <div className="truncate text-[11px] text-muted-foreground">{t(meter.label)}</div> : null}
                         {providerAccountShowRefreshTime(dimensions) ? <div className="truncate text-[11px] text-muted-foreground">{formatProviderAccountRefreshTime(account, t)}</div> : null}
                       </div>
@@ -2872,6 +2874,38 @@ function providerAccountCardSortShouldIgnoreTarget(target: EventTarget | null): 
   return target instanceof Element && Boolean(target.closest("button,a,input,select,textarea,[contenteditable='true'],[data-account-card-resize-handle]"));
 }
 
+const accountRetryClock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+
+function ProviderAccountAvailabilityLabel({ account }: { account: ProviderAccountSnapshot }) {
+  const t = useAppText();
+  const availability = account.availability;
+  if (!availability) return null;
+  if (availability.status === "rate_limited") {
+    return (
+      <div
+        className="truncate text-[11px] font-medium text-amber-700 dark:text-amber-400"
+        data-account-availability={availability.status}
+        title={new Date(availability.retryAt).toLocaleString()}
+      >
+        {t("Rate limited until {time}").replace("{time}", accountRetryClock.format(new Date(availability.retryAt)))}
+      </div>
+    );
+  }
+  return (
+    <div
+      className={cn("truncate text-[11px] font-medium", availability.status === "error" ? "text-destructive" : "text-emerald-700 dark:text-emerald-400")}
+      data-account-availability={availability.status}
+      title={availability.status === "error" ? availability.reason : undefined}
+    >
+      {availability.status === "error" ? t("Account error") : t("OK")}
+    </div>
+  );
+}
+
+function providerAccountUsageUnavailableLabel(account: ProviderAccountSnapshot, t: (value: string) => string): string {
+  return account.message || account.errors?.[0]?.message || t(account.availability ? "Usage data unavailable" : "Unavailable");
+}
+
 function ProviderAccountSinglePanel({
   account,
   dimensions,
@@ -2904,6 +2938,7 @@ function ProviderAccountSinglePanel({
           <ProviderAccountLogo account={account} className={cn("rounded-md", dimensions.height <= 1 ? "h-7 w-7" : "h-9 w-9")} providers={providers} />
           <div className="min-w-0">
             <div className={cn("truncate font-semibold", dimensions.height <= 1 ? "text-[12px]" : "text-[13px]")}>{providerAccountSnapshotLabel(account)}</div>
+            <ProviderAccountAvailabilityLabel account={account} />
             {providerAccountShowRefreshTime(dimensions) ? <div className="mt-0.5 truncate text-[11px] text-muted-foreground">{formatProviderAccountRefreshTime(account, t)}</div> : null}
           </div>
         </div>
@@ -2920,7 +2955,7 @@ function ProviderAccountSinglePanel({
           ))}
         </div>
       ) : (
-        <div className="truncate text-[12px] text-muted-foreground">{account.message || account.errors?.[0]?.message || t("Unavailable")}</div>
+        <div className="truncate text-[12px] text-muted-foreground">{providerAccountUsageUnavailableLabel(account, t)}</div>
       )}
     </div>
   );
@@ -2981,6 +3016,7 @@ function ProviderAccountSummaryCard({
               <ProviderAccountLogo account={account} className="h-8 w-8 rounded-md shadow-sm" providers={providers} />
               <div className="min-w-0">
                 <div className="truncate text-[13px] font-semibold leading-tight">{providerAccountSnapshotLabel(account)}</div>
+                <ProviderAccountAvailabilityLabel account={account} />
               </div>
             </div>
             {dragHandle || providerAccountShowRefresh(dimensions) ? (
@@ -3000,7 +3036,7 @@ function ProviderAccountSummaryCard({
               </div>
             ) : (
               <div className="line-clamp-2 min-w-0 text-[11px] font-medium leading-snug text-muted-foreground" data-provider-account-compact-message="true">
-                {account.message || account.errors?.[0]?.message || t("Unavailable")}
+                {providerAccountUsageUnavailableLabel(account, t)}
               </div>
             )}
           </div>
@@ -3021,6 +3057,7 @@ function ProviderAccountSummaryCard({
             <ProviderAccountLogo account={account} className="h-8 w-8 rounded-md" providers={providers} />
             <div className="min-w-0">
               <div className="truncate text-[13px] font-semibold">{providerAccountSnapshotLabel(account)}</div>
+              <ProviderAccountAvailabilityLabel account={account} />
               {providerAccountShowRefreshTime(dimensions) ? <div className="mt-0.5 truncate text-[11px] text-muted-foreground">{formatProviderAccountRefreshTime(account, t)}</div> : null}
             </div>
           </div>
@@ -3061,7 +3098,7 @@ function ProviderAccountSummaryCard({
           </>
         ) : (
           <div className="mt-3 flex min-h-0 flex-1 items-center overflow-hidden text-[12px] text-muted-foreground">
-            <span className="min-w-0 truncate">{account.message || account.errors?.[0]?.message || t("Unavailable")}</span>
+            <span className="min-w-0 truncate">{providerAccountUsageUnavailableLabel(account, t)}</span>
           </div>
         )}
         {resizeHandle}
@@ -3076,6 +3113,7 @@ function ProviderAccountSummaryCard({
           <ProviderAccountLogo account={account} className="h-8 w-8 rounded-md" providers={providers} />
           <div className="min-w-0">
             <div className="truncate text-[13px] font-semibold">{providerAccountSnapshotLabel(account)}</div>
+            <ProviderAccountAvailabilityLabel account={account} />
             {providerAccountShowRefreshTime(dimensions) ? <div className="mt-0.5 truncate text-[11px] text-muted-foreground">{formatProviderAccountRefreshTime(account, t)}</div> : null}
           </div>
         </div>
@@ -3096,7 +3134,7 @@ function ProviderAccountSummaryCard({
           ))}
         </div>
       ) : (
-        <div className="mt-2 truncate text-[12px] text-muted-foreground">{account.message || account.errors?.[0]?.message || t("Unavailable")}</div>
+        <div className="mt-2 truncate text-[12px] text-muted-foreground">{providerAccountUsageUnavailableLabel(account, t)}</div>
       )}
     </div>
   );

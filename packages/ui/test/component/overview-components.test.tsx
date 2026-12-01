@@ -11,6 +11,29 @@ import { accountSnapshots, installBrowserGlobals, usageStats } from "../fixtures
 
 installBrowserGlobals();
 
+test("OverviewView shows each credential's routing status without a usage meter", () => {
+  const overviewWidgets: OverviewWidgetConfig[] = [
+    { enabled: true, id: "account", size: "4:2", type: "account-balance", variant: "cards" }
+  ];
+  const baseAccount: ProviderAccountSnapshot = {
+    meters: [], provider: "Claude Code API", source: "unsupported", status: "unsupported", updatedAt: "2026-02-02T12:00:00Z"
+  };
+  const providerAccounts: ProviderAccountSnapshot[] = [
+    { ...baseAccount, credentialId: "max", credentialLabel: "Max", availability: { status: "ok" } },
+    {
+      ...baseAccount, credentialId: "second", credentialLabel: "Second account",
+      availability: { status: "rate_limited", retryAt: "2026-02-02T13:00:00Z" }
+    }
+  ];
+  const html = renderToStaticMarkup(
+    <OverviewView overviewWidgets={overviewWidgets} providerAccounts={providerAccounts} setUsageRange={() => undefined} usageRange="30d" usageStats={usageStats("30d")} />
+  );
+  assert.match(html, /Max/);
+  assert.match(html, /data-account-availability="ok"[^>]*>OK/);
+  assert.match(html, /Second account/);
+  assert.match(html, /data-account-availability="rate_limited"[^>]*>Rate limited until \d\d:\d\d/);
+});
+
 test("OverviewView renders every overview widget type", () => {
   const widgets: OverviewWidgetConfig[] = [
     { enabled: true, id: "status", size: "4:1", type: "system-status", variant: "timeline" },

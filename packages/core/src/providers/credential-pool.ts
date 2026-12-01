@@ -1,14 +1,18 @@
 import path from "node:path";
 import { resolveRuntimeConfigDir } from "@ccr/core/runtime/app-paths";
 import { CredentialQuarantineStore } from "@ccr/core/providers/credential-quarantine";
+import { notifyProviderCredentialQuarantine } from "@ccr/core/providers/credential-quarantine-notifier";
 import type { AppConfig, GatewayProviderConfig, ProviderCredentialConfig } from "@ccr/core/contracts/app";
 import { estimateLimitUsage, limitRules, readWindowCounter } from "@ccr/core/gateway/limits/window-limiter";
 import {
+  ProviderCredentialsQuarantinedError,
   type ApiKeyLimitRule,
   type ApiKeyLimitUsage,
+  type QuarantinedProviderAccount,
   type UpstreamAttempt
 } from "@ccr/core/gateway/internal/shared";
 import {
+  activeProviderCredentials,
   findProviderByPublicOrInternalName,
   findProviderCredentialByRuntimeId,
   findProviderCredentialBySlug,
@@ -18,7 +22,8 @@ import {
 
 const providerCredentialCooldownMs = 60_000;
 const quarantine = new CredentialQuarantineStore(path.join(resolveRuntimeConfigDir(), "credential-quarantine.json"));
-const providerCredentialCooldowns = new Map<string, { reason: string; until: number }>();
+type ProviderCredentialCooldown = { reason: string; until: number };
+const providerCredentialCooldowns = new Map<string, ProviderCredentialCooldown>();
 
 export function providerCredentialLimitState(
   provider: GatewayProviderConfig,
@@ -46,7 +51,7 @@ export function recordProviderCredentialOutcome(
   attempt: UpstreamAttempt,
   statusCode: number,
   responseHeaders: Headers
-): void {
+): ProviderCredentialsQuarantinedError | undefined {
   if (!attempt.logicalProvider || !attempt.credentialProtocol || !attempt.credentialChain?.length) return;
   const provider = findProviderByPublicOrInternalName(config, attempt.logicalProvider);
   if (!provider) return;
@@ -60,7 +65,10 @@ export function recordProviderCredentialOutcome(
 
   if (statusCode === 429) {
     quarantine.quarantine(providerCredentialStateKey(provider, credential));
-    return;
+    return reportProviderCredentialQuarantine(provider, activeProviderCredentials(provider).map((active) => ({
+      credential: active,
+      cooldown: readProviderCredentialCooldown(provider, active)
+    })));
   }
 
   if (statusCode >= 200 && statusCode < 500 && statusCode !== 401 && statusCode !== 403 && statusCode !== 429) {
@@ -68,7 +76,7 @@ export function recordProviderCredentialOutcome(
     clearProviderCredentialCooldown(provider, credential);
     return;
   }
-  if (statusCode === 401 || statusCode === 403 || statusCode === 429 || statusCode >= 500) {
+  if (statusCode === 401 || statusCode === 403 || statusCode >= 500) {
     setProviderCredentialCooldown(provider, credential, providerCredentialCooldownMs, `HTTP ${statusCode}`);
   }
 }
@@ -76,7 +84,7 @@ export function recordProviderCredentialOutcome(
 export function readProviderCredentialCooldown(
   provider: GatewayProviderConfig,
   credential: ProviderCredentialConfig
-): { reason: string; until: number } | undefined {
+): ProviderCredentialCooldown | undefined {
   const key = providerCredentialStateKey(provider, credential);
   const persistent = quarantine.read(key);
   if (persistent) return persistent;
@@ -85,6 +93,26 @@ export function readProviderCredentialCooldown(
   if (cooldown.until > Date.now()) return cooldown;
   providerCredentialCooldowns.delete(key);
   return undefined;
+}
+
+export function reportProviderCredentialQuarantine(
+  provider: GatewayProviderConfig,
+  credentials: ReadonlyArray<{ credential: ProviderCredentialConfig; cooldown: ProviderCredentialCooldown | undefined }>
+): ProviderCredentialsQuarantinedError | undefined {
+  const accounts: QuarantinedProviderAccount[] = [];
+  for (const { credential, cooldown } of credentials) {
+    if (cooldown?.reason !== "HTTP 429") return;
+    const id = providerCredentialRuntimeId(provider, credential);
+    accounts.push({
+      id,
+      label: credential.name?.trim() || credential.label?.trim() || id,
+      retryAt: cooldown.until
+    });
+  }
+  if (!accounts.length) return;
+  const error = new ProviderCredentialsQuarantinedError(provider.name, accounts);
+  notifyProviderCredentialQuarantine(error);
+  return error;
 }
 
 function providerCredentialFromInternalName(provider: GatewayProviderConfig, internalName: string | undefined): ProviderCredentialConfig | undefined {

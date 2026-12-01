@@ -402,7 +402,13 @@ export type ProviderAccountConnectorError = {
   source: ProviderAccountConnectorSource;
 };
 
+export type ProviderAccountAvailability =
+  | { status: "ok" }
+  | { status: "rate_limited"; retryAt: string }
+  | { status: "error"; reason: string };
+
 export type ProviderAccountSnapshot = {
+  availability?: ProviderAccountAvailability;
   credentialId?: string;
   credentialLabel?: string;
   errors?: ProviderAccountConnectorError[];
