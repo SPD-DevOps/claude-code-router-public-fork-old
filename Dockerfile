@@ -80,6 +80,8 @@ COPY docker/entrypoint.sh /usr/local/bin/ccr-docker-entrypoint
 COPY docker/pm2.config.cjs docker/pm2.config.cjs
 COPY docker/log-export.cjs docker/log-export.cjs
 COPY docker/audit-export.cjs docker/audit-export.cjs
+COPY docker/home-egress-failover/failover-proxy.mjs docker/home-egress-failover/failover-proxy.mjs
+COPY docker/home-egress-failover/run.mjs docker/home-egress-failover/run.mjs
 
 RUN ln -s /opt/ccr-cli/bin/ccr /usr/local/bin/ccr \
   && chmod +x /usr/local/bin/ccr-docker-entrypoint \
