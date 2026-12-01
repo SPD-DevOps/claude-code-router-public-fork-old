@@ -67,4 +67,28 @@ if (enableLogExport) {
   });
 }
 
+// Egress failover: local HTTP proxy on 127.0.0.1:3128. Primary = the home-egress proxy
+// (Twingate -> Orange Pi -> Vivo); when it is down it goes direct (cluster/Hetzner IP) and comes
+// back by itself. Point the CCR upstream proxy (proxy.upstream, mode custom) at 127.0.0.1:3128.
+// Harmless when nothing uses it. Disable with CCR_EGRESS_FAILOVER=0.
+const egressPrimary = process.env.CCR_EGRESS_FAILOVER_PRIMARY ||
+  (process.env.HOME_EGRESS_SERVICE_HOST
+    ? `http://${process.env.HOME_EGRESS_SERVICE_HOST}:${process.env.HOME_EGRESS_SERVICE_PORT_PROXY || "3128"}`
+    : "");
+if (!/^(0|false|no)$/i.test(process.env.CCR_EGRESS_FAILOVER || "") && egressPrimary) {
+  apps.push({
+    name: "egress-failover",
+    script: "/app/docker/home-egress-failover/run.mjs",
+    cwd: "/app",
+    interpreter: "node",
+    env: {
+      ...process.env,
+      LISTEN_HOST: "127.0.0.1",
+      LISTEN_PORT: process.env.CCR_EGRESS_FAILOVER_PORT || "3128",
+      STATUS_PORT: process.env.CCR_EGRESS_FAILOVER_STATUS_PORT || "3130",
+      PRIMARY_URL: egressPrimary
+    }
+  });
+}
+
 module.exports = { apps };
