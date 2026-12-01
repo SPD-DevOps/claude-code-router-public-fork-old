@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   appendAggregateErrorAttemptSummary,
   maxAggregateErrorDetailBodyBytes,
+  rewriteQuotaExceededError,
   shouldBufferAggregateErrorBody
 } from "@ccr/core/gateway/http/error-detail.ts";
 
@@ -358,4 +359,90 @@ test("shouldBufferAggregateErrorBody requires bounded JSON bodies", () => {
     shouldBufferAggregateErrorBody(headers([["content-type", "application/json"], ["content-length", String(maxAggregateErrorDetailBodyBytes + 1)]])),
     false
   );
+});
+
+function aggregate(attempts, extra = {}) {
+  return JSON.stringify({ error: { attempts, message: "All target providers failed.", ...extra } });
+}
+
+test("quota exceeded: provider 402 keeps 402 and becomes billing_error", () => {
+  const rewritten = rewriteQuotaExceededError(
+    aggregate([{ stage: "upstream", status: 402, provider: "openrouter", message: "upstream status 402: Insufficient credits." }]),
+    502
+  );
+  assert.ok(rewritten);
+  assert.equal(rewritten.status, 402);
+  const parsed = JSON.parse(rewritten.text);
+  assert.equal(parsed.error.type, "billing_error");
+  assert.equal(parsed.error.code, "quota_exceeded");
+  assert.ok(parsed.error.message.startsWith("Cota excedida (quota exceeded) no provedor openrouter: "));
+  assert.equal(parsed.error.attempts.length, 1);
+});
+
+test("quota exceeded: 429 insufficient_quota keeps 429 and becomes rate_limit_error", () => {
+  const rewritten = rewriteQuotaExceededError(
+    aggregate([{ stage: "upstream", status: 429, provider: "openai", message: "Upstream request failed.", details: { error: { type: "insufficient_quota", message: "You exceeded your current quota, please check your plan and billing details." } } }]),
+    429
+  );
+  assert.ok(rewritten);
+  assert.equal(rewritten.status, 429);
+  const parsed = JSON.parse(rewritten.text);
+  assert.equal(parsed.error.type, "rate_limit_error");
+  assert.equal(parsed.error.code, "quota_exceeded");
+  assert.match(parsed.error.message, /exceeded your current quota/);
+});
+
+test("quota exceeded: other statuses carrying quota text (Anthropic credit balance 400, Gemini, 403) become 429", () => {
+  const cases = [
+    { status: 400, message: "upstream status 400: Your credit balance is too low to access the Anthropic API." },
+    { status: 429, message: "upstream status 429: Quota exceeded for metric generativelanguage.googleapis.com/generate_content_free_tier_requests" },
+    { status: 403, message: "upstream status 403: You have reached your monthly spending limit." },
+    { status: 200, message: "stream error: usage_limit_reached" }
+  ];
+  for (const attempt of cases) {
+    const rewritten = rewriteQuotaExceededError(aggregate([{ stage: "upstream", provider: "p", ...attempt }]), 502);
+    assert.ok(rewritten, attempt.message);
+    assert.equal(rewritten.status, 429, attempt.message);
+  }
+});
+
+test("quota exceeded: plain rate limiting, context limits and unrelated errors are not quota", () => {
+  const notQuota = [
+    { status: 429, message: "upstream status 429: Throttling: Request rate increased too quickly." },
+    { status: 429, message: "upstream status 429: Rate limit reached for requests per minute." },
+    { status: 400, message: "upstream status 400: input length and `max_tokens` exceed context limit: 200000 + 8192 > 200000" },
+    { status: 403, message: "upstream status 403: Model access denied." },
+    { status: 500, message: "upstream status 500: internal error" }
+  ];
+  for (const attempt of notQuota) {
+    assert.equal(rewriteQuotaExceededError(aggregate([{ stage: "upstream", provider: "p", ...attempt }]), 502), undefined, attempt.message);
+  }
+});
+
+test("quota exceeded: only the final attempt decides (fallback chain exhausted)", () => {
+  const quotaThenDenied = aggregate([
+    { stage: "upstream", status: 429, provider: "a", message: "upstream status 429: insufficient_quota" },
+    { stage: "upstream", status: 403, provider: "b", message: "upstream status 403: Model access denied." }
+  ]);
+  assert.equal(rewriteQuotaExceededError(quotaThenDenied, 502), undefined);
+  const deniedThenQuota = aggregate([
+    { stage: "upstream", status: 403, provider: "a", message: "upstream status 403: Model access denied." },
+    { stage: "upstream", status: 429, provider: "b", message: "upstream status 429: insufficient_quota" }
+  ]);
+  const rewritten = rewriteQuotaExceededError(deniedThenQuota, 502);
+  assert.ok(rewritten);
+  assert.match(JSON.parse(rewritten.text).error.message, /no provedor b:/);
+});
+
+test("quota exceeded: pass-through provider errors without attempts are normalized, and it is idempotent", () => {
+  const passthrough = JSON.stringify({ type: "error", error: { type: "billing_error", message: "Payment required: top up your balance." } });
+  const rewritten = rewriteQuotaExceededError(passthrough, 402);
+  assert.ok(rewritten);
+  assert.equal(rewritten.status, 402);
+  const parsed = JSON.parse(rewritten.text);
+  assert.equal(parsed.type, "error");
+  assert.equal(parsed.error.code, "quota_exceeded");
+  assert.equal(rewriteQuotaExceededError(rewritten.text, 402), undefined);
+  assert.equal(rewriteQuotaExceededError("not json", 429), undefined);
+  assert.equal(rewriteQuotaExceededError("[]", 429), undefined);
 });
