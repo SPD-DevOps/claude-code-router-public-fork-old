@@ -35,7 +35,7 @@ import { codexMultiAgentBridgeResponseStream, prepareCodexMultiAgentBridgeReques
 import { rewriteAnthropicMessageStartModelStream, shouldRewriteAnthropicMessageStartModel } from "@ccr/core/gateway/features/anthropic-response-model";
 import { prepareCursorOpenAICompatChatBody } from "@ccr/core/gateway/features/cursor-compat";
 import { filteredResponseHeaders, formatError, formatUpstreamErrorForLog, forwardHeaders, inferGatewayClient, readRequestBody, sendJson, shouldCaptureGatewayUsage, shouldSendBody, stripLocalGatewayAuthHeaders } from "@ccr/core/gateway/http/io";
-import { appendAggregateErrorAttemptSummary, shouldBufferAggregateErrorBody } from "@ccr/core/gateway/http/error-detail";
+import { appendAggregateErrorAttemptSummary, rewriteQuotaExceededError, shouldBufferAggregateErrorBody } from "@ccr/core/gateway/http/error-detail";
 import { parseJsonObjectSafe, serializeJsonBody, takeJsonObject } from "@ccr/core/gateway/http/body";
 import { createGatewayModelsResponse, prepareClaudeAppDiscoveredModelRequest, prepareClaudeCodeDiscoveredModelRequest, shouldServeGatewayModelsResponse } from "@ccr/core/gateway/features/model-discovery";
 import { providerProtocolForClientProtocol, resolveProviderLogName, resolveResponseProviderProtocol, sanitizeHeaderValue } from "@ccr/core/providers/runtime-topology";
@@ -356,7 +356,7 @@ export class GatewayRequestPipeline {
           error: {
             type: "rate_limit_error",
             code: "usage_limit_reached",
-            message: error.message,
+            message: `Cota excedida (quota exceeded): ${error.message}`,
             provider: error.providerName,
             retry_at: new Date(error.retryAt).toISOString(),
             accounts: error.accounts.map((account) => ({
@@ -993,11 +993,18 @@ export class GatewayRequestPipeline {
           response.end();
           return;
         }
-        const outboundErrorText = appendAggregateErrorAttemptSummary(bufferedErrorText, upstreamResult.failedAttempts) ?? bufferedErrorText;
+        // When the whole fallback chain ended on a quota error, normalize it
+        // (status 402/429, error.code "quota_exceeded", "Cota excedida ..."); every
+        // other error keeps the per-attempt summary.
+        const quotaExceeded = rewriteQuotaExceededError(bufferedErrorText, upstreamResponse.status);
+        const outboundErrorText = quotaExceeded?.text
+          ?? appendAggregateErrorAttemptSummary(bufferedErrorText, upstreamResult.failedAttempts)
+          ?? bufferedErrorText;
+        const outboundStatus = quotaExceeded?.status ?? upstreamResponse.status;
         if (outboundErrorText !== bufferedErrorText) {
           responseHeaders.delete("content-length");
         }
-        response.writeHead(upstreamResponse.status, Object.fromEntries(filteredResponseHeaders(responseHeaders)));
+        response.writeHead(outboundStatus, Object.fromEntries(filteredResponseHeaders(responseHeaders)));
         finalizeOpenRouterDiscountSelection(false);
         if (shouldCaptureUsage) {
           recordUsage({
@@ -1011,10 +1018,10 @@ export class GatewayRequestPipeline {
             providerProtocol: resolveResponseProviderProtocol(responseHeaders, this.config),
             requestId,
             responseHeaders,
-            statusCode: upstreamResponse.status
+            statusCode: outboundStatus
           });
         }
-        writeRequestLog(upstreamResponse.status, responseHeaders, outboundErrorText);
+        writeRequestLog(outboundStatus, responseHeaders, outboundErrorText);
         response.end(outboundErrorText);
         return;
       }

@@ -119,6 +119,166 @@ export function appendAggregateErrorAttemptSummary(text: string, previousAttempt
   return `${JSON.stringify(enriched)}\n`;
 }
 
+/**
+ * Quota-exceeded normalization.
+ *
+ * Providers report an exhausted quota in many shapes: HTTP 402, HTTP 429 with
+ * `insufficient_quota`, Anthropic "credit balance is too low" (400), Gemini
+ * "Quota exceeded", 403s mentioning a spending/usage limit, and so on. Clients
+ * (the team's harnesses, Claude Code) cannot tell those apart from plain rate
+ * limiting, so when the whole fallback chain has failed because of quota the
+ * error is rewritten into one stable shape:
+ *   - status: the provider's own 402 or 429 is kept; any other status becomes 429;
+ *   - error.type: "billing_error" for 402, "rate_limit_error" for 429;
+ *   - error.code: "quota_exceeded";
+ *   - error.message: "Cota excedida (quota exceeded) no provedor X: <cause>".
+ * Only the final attempt decides, mirroring the context-limit translation: it
+ * is the failure the fallback chain ultimately returned. Plain rate limiting
+ * ("requests per minute") is not treated as quota.
+ */
+export const quotaExceededCode = "quota_exceeded";
+
+const quotaExceededMessagePrefix = "Cota excedida (quota exceeded)";
+
+const quotaSignals: readonly RegExp[] = [
+  /\binsufficient[_\s-]?(quota|funds|credits?|balance)\b/i,
+  /\bquota[_\s-]?(exceeded|exhausted|limit|reached)\b/i,
+  /\bexceeded (your |the |its )?(current )?(quota|usage limit|usage cap|spending limit|plan limit|monthly|daily|budget|credit)/i,
+  /\b(reached|hit) (your |the |its )?(usage|spending|monthly|daily|weekly|plan|credit)[\w\s-]{0,20}(limit|cap|quota)/i,
+  /\bcredit balance (is )?(too low|insufficient|exhausted)\b/i,
+  /\b(out of|no (more )?|ran out of) credits?\b/i,
+  /\busage[_\s-]?limit([_\s-]?reached)?\b/i,
+  /\b(billing|payment)[_\s-]?(hard[_\s-]?limit|required|error|not[_\s-]?active)\b/i,
+  /\bspending[_\s-]?limit\b/i,
+  /\bpayment required\b/i,
+  /\btoo many tokens per (day|week|month)\b/i,
+  /\b(daily|weekly|monthly) (token |request )?(limit|quota|cap)\b/i
+];
+
+// Messages that look like quota text but are about the request itself.
+const notQuotaSignals: readonly RegExp[] = [
+  /context (limit|length|window)/i,
+  /max_tokens/i,
+  /maximum context/i
+];
+
+function attemptCandidateTexts(attempt: AggregateErrorAttempt & Record<string, unknown>): string[] {
+  const texts: unknown[] = [attempt.message, attempt.code, attempt.type];
+  const pushRecord = (value: unknown, depth = 0): void => {
+    if (typeof value === "string") {
+      texts.push(value);
+      return;
+    }
+    if (typeof value !== "object" || value === null || Array.isArray(value) || depth > 2) {
+      return;
+    }
+    const record = value as Record<string, unknown>;
+    texts.push(record.message, record.code, record.type, record.raw, record.reason, record.status);
+    pushRecord(record.error, depth + 1);
+  };
+  pushRecord(attempt.details);
+  return texts
+    .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+    .map((value) => value.trim());
+}
+
+function attemptIsQuotaExceeded(attempt: AggregateErrorAttempt & Record<string, unknown>): boolean {
+  if (Number(attempt.status) === 402) {
+    return true;
+  }
+  const texts = attemptCandidateTexts(attempt);
+  if (texts.some((text) => notQuotaSignals.some((signal) => signal.test(text)))) {
+    return false;
+  }
+  return texts.some((text) => quotaSignals.some((signal) => signal.test(text)));
+}
+
+function quotaProviderLabel(error: Record<string, unknown>, attempt: Record<string, unknown>): string | undefined {
+  const fromAttempt = primitiveLabel(attempt.provider) ?? primitiveLabel(attempt.providerName);
+  if (fromAttempt) {
+    return fromAttempt;
+  }
+  const targets = error.target_providers;
+  if (Array.isArray(targets)) {
+    const labels = targets.map(primitiveLabel).filter((label): label is string => Boolean(label));
+    if (labels.length) {
+      return labels.join(", ");
+    }
+  }
+  return primitiveLabel(error.provider);
+}
+
+export type QuotaExceededRewrite = {
+  /** Status to send to the client: the provider's 402/429, or 429. */
+  status: 402 | 429;
+  text: string;
+};
+
+/**
+ * Rewrites an error body into the normalized quota-exceeded shape when the
+ * final failure was a quota error, or returns undefined (not JSON, not an
+ * error, not quota, already normalized). Handles the core gateway's aggregate
+ * error (`error.attempts`) and plain pass-through provider errors.
+ */
+export function rewriteQuotaExceededError(text: string, responseStatus: number): QuotaExceededRewrite | undefined {
+  let payload: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return undefined;
+    }
+    payload = parsed as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+  const error = payload.error;
+  if (typeof error !== "object" || error === null || Array.isArray(error)) {
+    return undefined;
+  }
+  const errorRecord = error as Record<string, unknown>;
+  if (errorRecord.code === quotaExceededCode) {
+    return undefined;
+  }
+
+  const attempts = Array.isArray(errorRecord.attempts) && errorRecord.attempts.length > 0
+    ? errorRecord.attempts as unknown[]
+    // Pass-through provider error: the error object itself is the only attempt.
+    : [{ status: responseStatus, message: errorRecord.message, details: errorRecord }];
+  const finalAttempt = attempts[attempts.length - 1];
+  if (typeof finalAttempt !== "object" || finalAttempt === null || Array.isArray(finalAttempt)) {
+    return undefined;
+  }
+  const final = finalAttempt as AggregateErrorAttempt & Record<string, unknown>;
+  if (!attemptIsQuotaExceeded(final)) {
+    return undefined;
+  }
+
+  const finalStatus = Number(final.status);
+  const status: 402 | 429 = finalStatus === 402 || (finalStatus !== 429 && responseStatus === 402)
+    ? 402
+    : 429;
+  // Prefer the text that actually describes the quota failure over a generic
+  // wrapper such as "Upstream request failed.".
+  const quotaText = attemptCandidateTexts(final).find((candidate) =>
+    !isGenericAttemptMessage(candidate) && quotaSignals.some((signal) => signal.test(candidate)));
+  const cause = (quotaText ? quotaText.slice(0, attemptMessageLimit) : undefined)
+    ?? attemptSummaryMessage(final)
+    ?? primitiveLabel(final.status)
+    ?? "limite de uso atingido";
+  const provider = quotaProviderLabel(errorRecord, final);
+  const message = `${quotaExceededMessagePrefix}${provider ? ` no provedor ${provider}` : ""}: ${cause}`;
+  const rewritten = {
+    ...payload,
+    error: {
+      ...errorRecord,
+      type: status === 402 ? "billing_error" : "rate_limit_error",
+      code: quotaExceededCode,
+      message
+    }
+  };
+  return { status, text: `${JSON.stringify(rewritten)}\n` };
+}
+
 type ContextLimitCounts = {
   contextLimit: number;
   inputTokens: number;
