@@ -4,6 +4,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSyn
 import { builtinModules, createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gatewayResponsesChatToolCallsPlugin } from "./gateway-responses-chat-tool-calls.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const requireFromHere = createRequire(import.meta.url);
@@ -30,6 +31,10 @@ export const electronMainOutDir = path.join(electronDistDir, "main");
 export const mainOutDir = electronMainOutDir;
 export const gatewayPackageRoot = resolveGatewayPackageRoot();
 export const gatewayRuntimeInput = resolveGatewayRuntimeInput(gatewayPackageRoot);
+export const responsesChatToolCallsPlugin = gatewayResponsesChatToolCallsPlugin(
+  gatewayPackageRoot,
+  path.join(coreSourceRoot, "gateway", "core-runtime", "responses-chat-tool-calls.ts")
+);
 export const electronGatewayRuntimeOutput = path.join(electronMainOutDir, "next-ai-gateway.js");
 export const botGatewaySdkPackageRoot = path.dirname(requireFromHere.resolve("@the-next-ai/bot-gateway-sdk/package.json"));
 export const botGatewaySdkEntryInput = path.join(botGatewaySdkPackageRoot, "dist", "index.js");
@@ -337,7 +342,7 @@ export function createMainBuildOptions({ mode = "production", plugins = [] } = {
     minify: mode === "production",
     outdir: electronMainOutDir,
     platform: "node",
-    plugins: [packageAliasPlugin(), ...plugins],
+    plugins: [packageAliasPlugin(), responsesChatToolCallsPlugin, ...plugins],
     sourcemap: mode !== "production",
     target: "node22"
   };
@@ -369,7 +374,7 @@ export function createCliBuildOptions({ mode = "production", plugins = [] } = {}
     minify: mode === "production",
     outdir: cliMainOutDir,
     platform: "node",
-    plugins: [forbidCliElectronPlugin(), packageAliasPlugin(), ...plugins],
+    plugins: [forbidCliElectronPlugin(), packageAliasPlugin(), responsesChatToolCallsPlugin, ...plugins],
     sourcemap: mode !== "production",
     target: "node22"
   };
@@ -401,7 +406,7 @@ export function createCoreServerBuildOptions({ mode = "production", plugins = []
     minify: mode === "production",
     outdir: coreMainOutDir,
     platform: "node",
-    plugins: [forbidCliElectronPlugin(), packageAliasPlugin(), ...plugins],
+    plugins: [forbidCliElectronPlugin(), packageAliasPlugin(), responsesChatToolCallsPlugin, ...plugins],
     sourcemap: mode !== "production",
     target: "node22"
   };
